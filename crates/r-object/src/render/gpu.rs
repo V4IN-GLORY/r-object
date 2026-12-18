@@ -587,6 +587,8 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 		force_fallback_adapter: false,
 	};
 	let given = match std::env::var("R_OBJECT_BACKEND").ok().as_deref() {
+		#[cfg(target_os = "android")]
+		Some("gles") => Some(wgpu::Backends::GL),
 		Some("vulkan") => Some(wgpu::Backends::VULKAN),
 		Some("dx12") => Some(wgpu::Backends::DX12),
 		Some("all") => Some(wgpu::Backends::PRIMARY),
@@ -652,7 +654,8 @@ async fn find_adapter() -> Result<(wgpu::Instance, wgpu::Adapter)> {
 			}
 		}
 	}
-	let instance = wgpu::Instance::new(&instance_descriptor(given.unwrap_or(wgpu::Backends::PRIMARY)));
+	let default_backends = if cfg!(target_os = "android") { wgpu::Backends::VULKAN | wgpu::Backends::GL } else { wgpu::Backends::PRIMARY };
+	let instance = wgpu::Instance::new(&instance_descriptor(given.unwrap_or(default_backends)));
 	let adapter = match instance.request_adapter(&options).await {
 		Ok(adapter) => adapter,
 		Err(_) => instance
