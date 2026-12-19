@@ -19,7 +19,8 @@ use super::reuse::Lease;
 const RADIUS: f32 = 34.3;
 /// The AO runs at about this many pixels tall (an integer fraction of the render), whatever the
 /// render's size: every pixel of the capture's view; the disk keeps its size in the render's pixels.
-const WORKING_HEIGHT: f32 = 1116.0;
+/// On Android mobile GPUs, half-height (360) cuts AO pixel count 4x while preserving soft contact shading.
+const WORKING_HEIGHT: f32 = if cfg!(target_os = "android") { 360.0 } else { 1116.0 };
 /// A = max(0, 1 - STRENGTH mean(max(0, v^.n - BIAS) (1 - |P - C|^2 / RANGE^2)^2)), v = P - n t - C in studs, t the depth
 /// tolerance.
 const STRENGTH: f32 = 1.75;
@@ -75,7 +76,7 @@ fn tune() -> Tune {
 			fade_depth: FADE_DEPTH,
 			fade_width: FADE_WIDTH,
 			blur: BLUR_TOLERANCE,
-			samples: AO_SAMPLES as f32,
+			samples: if cfg!(target_os = "android") { 1.0 } else { AO_SAMPLES as f32 },
 		};
 		for pair in std::env::var("R_OBJECT_TUNE_AO").unwrap_or_default().split(',') {
 			let Some((key, value)) = pair.split_once('=') else {

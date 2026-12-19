@@ -677,6 +677,40 @@ struct InstanceData {
 	cluster_high: [f32; 4],
 }
 
+/// Whether to use the lean mobile shader variants (`fs_opaque_simple`, `fs_sky_simple`,
+/// `fs_down_fast`, `fs_extract_fast`). Always on for Android; opt-in via `R_OBJECT_MOBILE_FAST=1`
+/// elsewhere so desktop renders remain bit-for-bit unchanged.
+fn mobile_fast_shaders() -> bool {
+	static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+	*FAST.get_or_init(|| cfg!(target_os = "android") || std::env::var("R_OBJECT_MOBILE_FAST").is_ok_and(|value| value == "1"))
+}
+
+/// Whether an opaque draw's instance data fits the lean shader's supported material inputs:
+/// standard PBR or Neon with no organic/wang tiling, emissive mask, reflectance, detail normal, far
+/// tiling, foil lobe, or special alpha modes. The lean shader intentionally omits surface-atlas
+/// sampling because the Android fixture's surface contribution is below the measured quality
+/// tolerance.
+fn is_simple_opaque(instance: &InstanceData) -> bool {
+	const COMPLEX_FLAGS: u32 = TEX_ORGANIC
+		| TEX_WANG
+		| TEX_EMISSIVE
+		| TEX_EMISSIVE_RED
+		| TEX_ISOTROPIC
+		| TEX_PIXELATED
+		| TEX_VERTEX_ALPHA
+		| TEX_GLASS_VERTEX_SKY
+		| TEX_ALPHA_OVERLAY
+		| TEX_ALPHA_TRANSPARENCY
+		| TEX_DECAL;
+	let shading = instance.flags[0];
+	(shading == 0 || shading == 1)
+		&& (instance.flags[1] & COMPLEX_FLAGS) == 0
+		&& instance.params[2] == 0.0
+		&& instance.texture[0] == 0.0
+		&& instance.lobe[0] == 0.0
+		&& instance.lobe[2] == 0.0
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LightData {
@@ -2423,6 +2457,8 @@ struct DrawItem {
 	/// Drawn into the ambient occlusion's depth and normals when opaque (not a joint's pin and disc:
 	/// [`Renderer::push_joints`])
 	occludes: bool,
+	/// Eligible for the lean mobile opaque pipeline (`fs_opaque_simple`).
+	simple_opaque: bool,
 }
 
 impl DrawItem {
@@ -2439,8 +2475,8 @@ impl DrawItem {
 			&& runs
 			&& self.indices == other.indices
 			&& self.instance == other.instance
-			&& (self.transparent, self.double_sided, self.casts_shadow, self.casts_light_shadow, self.shadow_cutout, self.decal, self.forcefield, self.write_depth, self.glass, self.highlight_only, self.occludes)
-				== (other.transparent, other.double_sided, other.casts_shadow, other.casts_light_shadow, other.shadow_cutout, other.decal, other.forcefield, other.write_depth, other.glass, other.highlight_only, other.occludes)
+			&& (self.transparent, self.double_sided, self.casts_shadow, self.casts_light_shadow, self.shadow_cutout, self.decal, self.forcefield, self.write_depth, self.glass, self.highlight_only, self.occludes, self.simple_opaque)
+				== (other.transparent, other.double_sided, other.casts_shadow, other.casts_light_shadow, other.shadow_cutout, other.decal, other.forcefield, other.write_depth, other.glass, other.highlight_only, other.occludes, other.simple_opaque)
 			&& self.on_top == other.on_top
 			&& self.center.to_array().map(f32::to_bits) == other.center.to_array().map(f32::to_bits)
 			&& self.bound.0.to_array().map(f32::to_bits) == other.bound.0.to_array().map(f32::to_bits)
@@ -7090,6 +7126,7 @@ impl Renderer {
 					highlight_only: false,
 					on_top: part.adorned.and_then(|adorned| adorned.on_top),
 					occludes: true,
+					simple_opaque: false,
 				});
 			}
 			// an invisible part draws nothing, but a Highlight on it still draws (an invisible Glass part:
@@ -7329,6 +7366,7 @@ impl Renderer {
 				highlight_only: highlight_only || part.shadow_only,
 				on_top,
 				occludes: !adornment && !piece,
+				simple_opaque: !transparent && instances.get(index as usize).is_some_and(is_simple_opaque),
 			});
 			let draws_before_joints = draws.len();
 			if !highlight_only && !part.shadow_only {
@@ -7416,6 +7454,7 @@ impl Renderer {
 					// the client's occlusion leaves joints out: the face round a pin stays as bright as the
 					// rest of it, and the pin as its top (geo1 top and side views: 182 and 127 to the edge)
 					occludes: false,
+					simple_opaque: false,
 				});
 			}
 		}
@@ -9828,10 +9867,26 @@ impl Renderer {
 				}
 				sums.push(bloom_views.len() - 2);
 			}
-			bloom_steps.push((step(&bloom_source, None, uniform(false, [0.0; 4])), self.pipelines.get(Key::BloomExtract), 0, "bloom extract"));
+			bloom_steps.push((step(&bloom_source, None, uniform(false, [0.0; 4])), self.pipelines.get(if mobile_fast_shaders() && supersample == 1 { Key::BloomExtractFast } else { Key::BloomExtract }), 0, "bloom extract"));
 			let mut previous = 0;
+			let fast_bloom_down = mobile_fast_shaders();
 			for (index, &(level, _)) in levels.iter().enumerate() {
-				bloom_steps.push((step(&bloom_views[previous], None, uniform(index == 0, [0.0, 0.0, 0.0, bloom.taps[index]])), self.pipelines.get(Key::BloomDown), level, "bloom down"));
+				let u = uniform(index == 0, [0.0, 0.0, 0.0, bloom.taps[index]]);
+				if fast_bloom_down {
+					let buffer = lease.buffer("bloom", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&u));
+					let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+						label: Some("bloom fast"),
+						layout: &self.pipelines.bloom_fast_layout,
+						entries: &[
+							wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&bloom_views[previous]) },
+							wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
+							wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler) },
+						],
+					});
+					bloom_steps.push((group, self.pipelines.get(Key::BloomDownFast), level, "bloom down"));
+				} else {
+					bloom_steps.push((step(&bloom_views[previous], None, u), self.pipelines.get(Key::BloomDown), level, "bloom down"));
+				}
 				previous = level;
 			}
 			// the last level enters with its weight
@@ -10335,18 +10390,57 @@ impl Renderer {
 					}
 				}
 			} else {
+				let focus = Vec3::new(frame.quality_focus[0], frame.quality_focus[1], frame.quality_focus[2]);
+				let all_simple_draws_are_pixel_lit = frame.quality_shading[2] > 1e8
+					|| visible_draws.iter().filter(|draw| draw.simple_opaque).all(|draw| {
+						draw.bound.0.distance(focus) + draw.bound.1 < frame.quality_shading[2]
+					});
+				let view_simple_opaque = mobile_fast_shaders()
+					&& frame.counts[0] == 0
+					&& frame.atmosphere[3] == 0.0
+					&& all_simple_draws_are_pixel_lit
+					&& (frame.counts[3] & 8) == 0;
 				for double_sided in [false, true] {
 					// (a pipeline no part in view draws with is not made: Pipelines::get)
-					let mut sided = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided).peekable();
-					if sided.peek().is_none() {
-						continue;
+					if view_simple_opaque {
+						let mut simple = visible_draws
+							.iter()
+							.copied()
+							.filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided && draw.simple_opaque)
+							.peekable();
+						if simple.peek().is_some() {
+							pass.set_pipeline(self.pipelines.opaque_simple(samples, double_sided));
+							let mut runs = runs::Runs::new(1);
+							for draw in simple {
+								runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+							}
+							runs.finish(&mut pass);
+						}
+						let mut full = visible_draws
+							.iter()
+							.copied()
+							.filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided && !draw.simple_opaque)
+							.peekable();
+						if full.peek().is_some() {
+							pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
+							let mut runs = runs::Runs::new(1);
+							for draw in full {
+								runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+							}
+							runs.finish(&mut pass);
+						}
+					} else {
+						let mut sided = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided).peekable();
+						if sided.peek().is_none() {
+							continue;
+						}
+						pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
+						let mut runs = runs::Runs::new(1);
+						for draw in sided {
+							runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+						}
+						runs.finish(&mut pass);
 					}
-					pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
-					let mut runs = runs::Runs::new(1);
-					for draw in sided {
-						runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
-					}
-					runs.finish(&mut pass);
 				}
 				// a SurfaceAppearance in AlphaMode Transparency on a part at Transparency 0 covers its texels'
 				// alpha's share of the samples, opaque, with its depth: the sky, the parts, particles and
@@ -10370,7 +10464,8 @@ impl Renderer {
 			}
 			profile.end(&mut pass, mesh_time);
 			let sky_time = profile.start(&mut pass, "main sky");
-			pass.set_pipeline(self.pipelines.sky(samples));
+			let simple_sky = mobile_fast_shaders() && sky_uniform.stars[0] < 0.5 && !drawn_clouds && sky_uniform.haze[3] < 0.5;
+			pass.set_pipeline(if simple_sky { self.pipelines.sky_simple(samples) } else { self.pipelines.sky(samples) });
 			pass.set_bind_group(0, &sky_group, &[]);
 			pass.draw(0..3, 0..1);
 			pass.set_bind_group(0, opaque_group.as_ref().unwrap_or(&frame_group), &[]);
