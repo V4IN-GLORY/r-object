@@ -4,7 +4,8 @@
 // vertex alpha 0 leaves a hole through it.
 
 @group(0) @binding(0) var depth_single: texture_depth_2d;
-@group(0) @binding(1) var depth_samples: texture_depth_multisampled_2d;
+// read as a float texture, as ao.wgsl's depth_samples
+@group(0) @binding(1) var depth_samples: texture_multisampled_2d<f32>;
 
 @fragment
 fn fs_opaque_share(input: FullscreenOutput) -> @location(0) vec4<f32> {
@@ -17,7 +18,7 @@ fn fs_opaque_share_samples(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	let count = i32(textureNumSamples(depth_samples));
 	var covered = 0.0;
 	for (var s = 0; s < count; s++) {
-		covered += select(0.0, 1.0, textureLoad(depth_samples, pixel, s) > 0.0);
+		covered += select(0.0, 1.0, textureLoad(depth_samples, pixel, s).x > 0.0);
 	}
 	return vec4<f32>(covered / f32(count));
 }

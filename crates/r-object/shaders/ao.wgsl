@@ -28,8 +28,9 @@ struct AoParams {
 @group(0) @binding(2) var<uniform> ao: AoParams;
 // the half-resolution results: the disk's (fs_ao_blur), or the blurred ones (fs_ao_up)
 @group(0) @binding(3) var occlusion: texture_2d<f32>;
-// the multisampled prepass (fs_ao_resolve)
-@group(0) @binding(5) var depth_samples: texture_depth_multisampled_2d;
+// the multisampled prepass (fs_ao_resolve); its depth read as a float texture, as Mali-G71's Vulkan driver
+// fails to make any pipeline that reads a multisampled depth texture
+@group(0) @binding(5) var depth_samples: texture_multisampled_2d<f32>;
 @group(0) @binding(6) var normal_samples: texture_multisampled_2d<f32>;
 // the half-resolution depth, reversed as the surfaces' (0: none)
 @group(0) @binding(7) var half_depths: texture_2d<f32>;
@@ -199,7 +200,7 @@ fn fs_ao_resolve(input: FullscreenOutput) -> Resolved {
 	// reversed depth: 0 uncovered, smaller further
 	var farthest = 2.0;
 	for (var s = 0; s < i32(textureNumSamples(depth_samples)); s++) {
-		let d = textureLoad(depth_samples, pixel, s);
+		let d = textureLoad(depth_samples, pixel, s).x;
 		if (d < farthest) {
 			farthest = d;
 			resolved.normal = vec4<f32>(textureLoad(normal_samples, pixel, s).xyz, 1.0);
@@ -218,7 +219,7 @@ fn fs_ao_resolve(input: FullscreenOutput) -> Resolved {
 // (render::first_sample)
 @fragment
 fn fs_ao_first_sample(input: FullscreenOutput) -> @builtin(frag_depth) f32 {
-	return textureLoad(depth_samples, vec2<i32>(input.clip.xy), 0);
+	return textureLoad(depth_samples, vec2<i32>(input.clip.xy), 0).x;
 }
 
 // A clip's occlusion kept from frame to frame while its camera holds still (render::ao::AoHistory). A

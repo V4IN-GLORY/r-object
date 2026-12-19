@@ -585,7 +585,7 @@ impl Pipelines {
 		};
 		let ao_resolve_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("ao resolve"),
-			entries: &[buffer_entry(2, wgpu::BufferBindingType::Uniform), multisampled(5, wgpu::TextureSampleType::Depth), multisampled(6, unfiltered)],
+			entries: &[buffer_entry(2, wgpu::BufferBindingType::Uniform), multisampled(5, unfiltered), multisampled(6, unfiltered)],
 		});
 
 		let sun_moments_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -682,7 +682,8 @@ impl Pipelines {
 				entries: &[wgpu::BindGroupLayoutEntry {
 					binding: multisampled as u32,
 					visibility: wgpu::ShaderStages::FRAGMENT,
-					ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Depth, view_dimension: wgpu::TextureViewDimension::D2, multisampled },
+					// a multisampled depth read as a float texture (ao.wgsl's depth_samples)
+					ty: wgpu::BindingType::Texture { sample_type: if multisampled { unfiltered } else { wgpu::TextureSampleType::Depth }, view_dimension: wgpu::TextureViewDimension::D2, multisampled },
 					count: None,
 				}],
 			})

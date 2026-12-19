@@ -711,6 +711,34 @@ fn low_priority_device(adapter: &wgpu::Adapter, descriptor: &wgpu::DeviceDescrip
 	}
 }
 
+/// `wanted` with every limit the adapter falls short of lowered to what it supports, the rest kept:
+/// a phone GPU offers less than wgpu's defaults in places the renderer never reaches (Mali's Vulkan
+/// four color attachments, its GLES 128 workgroup rows), and asking for more fails the device.
+fn no_better_than(wanted: wgpu::Limits, supported: &wgpu::Limits) -> wgpu::Limits {
+	let mut limits = wanted;
+	macro_rules! lowered {
+		($($maximum:ident),* ; $($minimum:ident),*) => {
+			$(limits.$maximum = limits.$maximum.min(supported.$maximum);)*
+			$(limits.$minimum = limits.$minimum.max(supported.$minimum);)*
+		};
+	}
+	lowered!(
+		max_texture_dimension_1d, max_texture_dimension_2d, max_texture_dimension_3d, max_texture_array_layers,
+		max_bind_groups, max_bindings_per_bind_group, max_dynamic_uniform_buffers_per_pipeline_layout,
+		max_dynamic_storage_buffers_per_pipeline_layout, max_sampled_textures_per_shader_stage, max_samplers_per_shader_stage,
+		max_storage_buffers_per_shader_stage, max_storage_textures_per_shader_stage, max_uniform_buffers_per_shader_stage,
+		max_binding_array_elements_per_shader_stage, max_uniform_buffer_binding_size, max_storage_buffer_binding_size,
+		max_vertex_buffers, max_buffer_size, max_vertex_attributes, max_vertex_buffer_array_stride,
+		max_inter_stage_shader_components, max_color_attachments, max_color_attachment_bytes_per_sample,
+		max_compute_workgroup_storage_size, max_compute_invocations_per_workgroup, max_compute_workgroup_size_x,
+		max_compute_workgroup_size_y, max_compute_workgroup_size_z, max_compute_workgroups_per_dimension, max_subgroup_size,
+		max_push_constant_size, max_non_sampler_bindings, max_task_workgroup_total_count, max_task_workgroups_per_dimension,
+		max_mesh_multiview_count, max_mesh_output_layers, max_blas_primitive_count, max_blas_geometry_count, max_tlas_instance_count;
+		min_uniform_buffer_offset_alignment, min_storage_buffer_offset_alignment
+	);
+	limits
+}
+
 impl Gpu {
 	pub fn new() -> Result<Self> {
 		Self::with_memory_hints(memory_hints())
@@ -770,9 +798,16 @@ impl Gpu {
 		if std::env::var("R_OBJECT_PIPELINE_CACHE").is_ok_and(|value| value == "0") || std::env::var_os("R_OBJECT_SHADER_DIR").is_some_and(|value| !value.is_empty()) {
 			wanted.remove(wgpu::Features::PIPELINE_CACHE);
 		}
+		// the frame's bindings give vertex shaders storage buffers: Mali-G71's GLES has none there
+		anyhow::ensure!(
+			adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::VERTEX_STORAGE),
+			"the GPU adapter {} ({:?}) has no storage buffers in vertex shaders, which r-object draws with",
+			adapter.get_info().name,
+			adapter.get_info().backend
+		);
 		let features = adapter.features() & wanted;
-		let mut limits = wgpu::Limits::default();
 		let supported = adapter.limits();
+		let mut limits = no_better_than(wgpu::Limits::default(), &supported);
 		limits.max_texture_dimension_2d = supported.max_texture_dimension_2d.min(16384);
 		limits.max_buffer_size = supported.max_buffer_size;
 		limits.max_storage_buffer_binding_size = supported.max_storage_buffer_binding_size;
@@ -1702,5 +1737,37 @@ mod vram_pin_tests {
 		assert_eq!(parse_pin(Some("0")), None);
 		assert_eq!(parse_pin(Some("lots")), None);
 		assert_eq!(parse_pin(None), None);
+	}
+}
+
+#[cfg(test)]
+mod limit_tests {
+	use super::*;
+
+	/// The Galaxy A30's Mali-G71 offers four color attachments on Vulkan and 128 workgroup rows on GLES, under
+	/// wgpu's defaults of eight and 256: the device is asked for what it has, and a desktop GPU's request is unchanged
+	#[test]
+	fn a_phone_gpu_is_asked_for_no_more_than_it_offers() {
+		let defaults = wgpu::Limits::default();
+		let mali = wgpu::Limits {
+			max_color_attachments: 4,
+			max_compute_workgroup_size_y: 128,
+			min_uniform_buffer_offset_alignment: 16,
+			min_storage_buffer_offset_alignment: 1024,
+			min_subgroup_size: 4,
+			max_subgroup_size: 16,
+			..defaults.clone()
+		};
+		let asked = no_better_than(defaults.clone(), &mali);
+		assert!(asked.check_limits(&mali), "{asked:?}");
+		assert!(!defaults.check_limits(&mali), "the defaults are what failed the A30's device");
+		assert_eq!(asked.max_color_attachments, 4);
+		assert_eq!(asked.max_compute_workgroup_size_y, 128);
+		assert_eq!(asked.min_uniform_buffer_offset_alignment, 256, "a smaller alignment than the default is not asked for");
+		assert_eq!(asked.min_storage_buffer_offset_alignment, 1024);
+		assert_eq!((asked.min_subgroup_size, asked.max_subgroup_size), (0, 0), "no subgroups are asked for");
+		assert_eq!(asked.max_texture_dimension_2d, defaults.max_texture_dimension_2d);
+		let desktop = wgpu::Limits { max_color_attachments: 8, max_compute_workgroup_size_y: 1024, max_buffer_size: 1 << 40, ..defaults.clone() };
+		assert_eq!(no_better_than(defaults.clone(), &desktop), defaults);
 	}
 }
