@@ -100,6 +100,7 @@ pub enum Key {
 	BloomUp,
 	BloomBlurAdd,
 	Resolve,
+	ResolveOpaque,
 	/// The opaque parts' depth from the camera, single-sampled, for ForceField's contact glow and soft
 	/// particles (double-sided parts'?)
 	SceneDepth(bool),
@@ -149,7 +150,7 @@ pub enum Key {
 
 impl Key {
 	/// How many there are ([`Key::index`]).
-	const COUNT: usize = 96;
+	const COUNT: usize = 97;
 
 	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
 	/// first's.
@@ -194,6 +195,7 @@ impl Key {
 			Key::BloomDown => 11,
 			Key::BloomUp => 12,
 			Key::Resolve => 13,
+			Key::ResolveOpaque => 96,
 			Key::SceneDepth(double_sided) => 14 + double_sided as usize,
 			Key::SceneDepthCutout(double_sided) => 16 + double_sided as usize,
 			Key::SceneDepthCoverage(double_sided) => 18 + double_sided as usize,
@@ -255,6 +257,7 @@ impl Key {
 			Key::BloomUp,
 			Key::BloomBlurAdd,
 			Key::Resolve,
+			Key::ResolveOpaque,
 		];
 		for flag in [false, true] {
 			keys.extend([Key::SceneDepth(flag), Key::SceneDepthCutout(flag), Key::SceneDepthCoverage(flag), Key::AoPrepass(flag), Key::AoPrepassCoverage(flag), Key::AoPrepassSamples(flag), Key::AoPrepassCoverageSamples(flag), Key::OpaqueShare(flag)]);
@@ -913,7 +916,8 @@ impl Pipelines {
 			Key::BloomBlur => self.bloom_pipeline("fs_blur", &self.bloom_pipeline_layout),
 			Key::BloomUp => self.bloom_pipeline("fs_up", &self.bloom_pipeline_layout),
 			Key::BloomBlurAdd => self.bloom_pipeline("fs_blur_add", &self.bloom_pair_pipeline_layout),
-			Key::Resolve => self.resolve_pipeline(),
+			Key::Resolve => self.resolve_pipeline("fs_resolve"),
+			Key::ResolveOpaque => self.resolve_pipeline("fs_resolve_opaque"),
 			Key::SceneDepth(double_sided) => self.scene_depth_pipeline(cull(double_sided)),
 			Key::SceneDepthCutout(double_sided) => self.scene_depth_cutout_pipeline(cull(double_sided), "fs_cutout_prepass"),
 			Key::SceneDepthCoverage(double_sided) => self.scene_depth_cutout_pipeline(cull(double_sided), "fs_coverage_prepass"),
@@ -1112,7 +1116,7 @@ impl Pipelines {
 		})
 	}
 
-	fn resolve_pipeline(&self) -> wgpu::RenderPipeline {
+	fn resolve_pipeline(&self, entry: &str) -> wgpu::RenderPipeline {
 		let module = self.module(Module::Resolve);
 		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 			label: Some("resolve"),
@@ -1123,7 +1127,7 @@ impl Pipelines {
 			multisample: Default::default(),
 			fragment: Some(wgpu::FragmentState {
 				module,
-				entry_point: Some("fs_resolve"),
+				entry_point: Some(entry),
 				targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
 				compilation_options: Default::default(),
 			}),
@@ -1851,6 +1855,23 @@ impl PointMomentsPipelines {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mobile_opaque_resolve_leaves_other_display_transforms_on_the_full_pipeline() {
+		use super::super::ResolveUniform;
+		let plain = ResolveUniform { params: [0.5, 1.0, 1.0, 0.0], correction: [0.0; 4], tint: [1.0; 4], bloom: [1.0; 4], rays: [0.0, 0.0, 0.0, 0.9] };
+		assert_eq!(plain.pipeline(true), Key::ResolveOpaque);
+		assert_eq!(plain.pipeline(false), Key::Resolve);
+		for (curve, supersample, alpha) in [(0.0, 1.0, 0.0), (2.0, 1.0, 0.0), (1.0, 2.0, 0.0), (1.0, 1.0, 1.0), (1.0, 1.0, 2.0)] {
+			assert_eq!(ResolveUniform { params: [0.5, curve, supersample, alpha], ..plain }.pipeline(true), Key::Resolve);
+		}
+		assert_eq!(ResolveUniform { correction: [0.0, 0.0, 0.0, 1.0], ..plain }.pipeline(true), Key::Resolve);
+		for i in 0..3 {
+			let mut effects = plain;
+			effects.rays[i] = 1.0;
+			assert_eq!(effects.pipeline(true), Key::Resolve);
+		}
+	}
 
 	/// Every key has a place of its own among the pipelines kept, and a sample count the pipelines are
 	/// not made for draws with the first's.

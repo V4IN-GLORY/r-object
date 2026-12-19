@@ -805,6 +805,17 @@ struct ResolveUniform {
 	rays: [f32; 4],
 }
 
+impl ResolveUniform {
+	fn pipeline(&self, mobile: bool) -> Key {
+		let [_, curve, samples, alpha_mode] = self.params;
+		if mobile && samples == 1.0 && curve == 1.0 && alpha_mode == 0.0 && self.correction[3] == 0.0 && self.rays[..3] == [0.0; 3] {
+			Key::ResolveOpaque
+		} else {
+			Key::Resolve
+		}
+	}
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct BloomUniform {
@@ -10724,7 +10735,7 @@ impl Renderer {
 				timestamp_writes: profile.pass("resolve"),
 				occlusion_query_set: None,
 			});
-			pass.set_pipeline(self.pipelines.get(Key::Resolve));
+			pass.set_pipeline(self.pipelines.get(resolve_uniform.pipeline(mobile_fast_shaders())));
 			pass.set_bind_group(0, &resolve_group, &[]);
 			pass.draw(0..3, 0..1);
 		}

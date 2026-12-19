@@ -151,6 +151,19 @@ fn fs_resolve(input: FullscreenOutput) -> @location(0) vec4<f32> {
 	return vec4<f32>(shown, 1.0);
 }
 
+// The mobile path without supersampling or post effects other than bloom: a single HDR load.
+@fragment
+fn fs_resolve_opaque(input: FullscreenOutput) -> @location(0) vec4<f32> {
+	let p = textureLoad(hdr, vec2<i32>(input.clip.xy), 0);
+	let straight = select(vec3<f32>(0.0), p.rgb / p.a, p.a > 1e-5);
+	var light = straight * straight * p.a * resolve.params.x;
+	if resolve.bloom.z > 0.5 {
+		let uv = input.clip.xy / (vec2<f32>(textureDimensions(bloom_texture)) * resolve.bloom.y);
+		light += textureSampleLevel(bloom_texture, bloom_sampler, uv, 0.0).rgb * resolve.bloom.x;
+	}
+	return vec4<f32>(sqrt(tonemap(light, 1.0)), 1.0);
+}
+
 // A transparent background (notes/render.md "Transparent backgrounds"): straight alpha. The scene
 // target's colour is premultiplied √x, light that covers nothing (LightEmission's share) added to it
 // and not to the alpha, which is the share of the background covered: over black the scene shows the
