@@ -46,6 +46,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           base=$(git merge-base HEAD origin/main)
-          tag="android-$(git rev-parse --short "$base")"
+          tag="android-$(git rev-parse --short "$base")-$(git rev-parse --short HEAD)"  # head too, so each push gets its own release
           gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --latest=false \
             --notes "Android arm64, API 30. Upstream $base." assets/*
