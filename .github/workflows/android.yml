@@ -1,0 +1,52 @@
+name: Android arm64
+on:
+  workflow_dispatch:
+  push:
+    branches: [android-release]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.repository == 'V4IN-GLORY/r-object' && github.ref == 'refs/heads/android-release'
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: aarch64-linux-android
+      CARGO_PROFILE_RELEASE_INCREMENTAL: 'false'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: 8
+      CARGO_PROFILE_RELEASE_STRIP: debuginfo
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build for Android 11
+        run: |
+          rustup target add "$TARGET"
+          ndk="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          export CC_aarch64_linux_android="$ndk/aarch64-linux-android30-clang"
+          export CXX_aarch64_linux_android="$ndk/aarch64-linux-android30-clang++"
+          export AR_aarch64_linux_android="$ndk/llvm-ar"
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
+          cargo build --release --locked --target "$TARGET" --bin r-object --example tools
+          mkdir assets
+          cp "target/$TARGET/release/r-object" "assets/r-object-$TARGET"
+          cp "target/$TARGET/release/examples/tools" "assets/gpu-probe-$TARGET"  # the tools binary; run it as gpu-probe gpu_probe
+          for bin in r-object gpu-probe; do
+            asset="$bin-$TARGET"
+            file "assets/$asset" | grep 'ELF 64-bit.*ARM aarch64.*linker64'
+            test -s "assets/$asset"
+            du -h "assets/$asset"
+            readelf -d "assets/$asset" | grep NEEDED | tee dependencies
+            if grep -Fq 'libc++_shared.so' dependencies; then exit 1; fi
+            (cd assets && sha256sum "$asset" | tee "$asset.sha256")
+          done
+      - name: Publish Android release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base=$(git merge-base HEAD origin/main)
+          tag="android-$(git rev-parse --short "$base")-$(git rev-parse --short HEAD)"  # head too, so each push gets its own release
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --latest=false \
+            --notes "Android arm64, API 30. Upstream $base." assets/*
