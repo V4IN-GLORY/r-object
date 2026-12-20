@@ -2,12 +2,13 @@
 
 use std::process::{Command, ExitCode, Termination};
 
-// Each tool is a module written like a standalone example: `pub fn main`, its arguments from std::env::args()
+// Each tool is a module written like a standalone example: `pub fn main`, its arguments from std::env::args();
+// a #[cfg] before a name leaves the tool out where its modules don't build
 macro_rules! tools {
-	($($name:ident),+ $(,)?) => {
-		$(mod $name;)+
+	($($(#[$attribute:meta])* $name:ident),+ $(,)?) => {
+		$($(#[$attribute])* mod $name;)+
 
-		const TOOLS: &[(&str, fn() -> ExitCode)] = &[$((stringify!($name), || $name::main().report())),+];
+		const TOOLS: &[(&str, fn() -> ExitCode)] = &[$($(#[$attribute])* (stringify!($name), || $name::main().report())),+];
 	};
 }
 
@@ -27,6 +28,7 @@ tools!(
 	fetch_asset,
 	fetch_image,
 	filter_model,
+	gpu_probe,
 	gpu_start,
 	grep_model,
 	gui_scan,
@@ -45,6 +47,7 @@ tools!(
 	place_tree,
 	reflect,
 	rerender,
+	#[cfg(windows)] // the Studio capture harness is Windows only
 	resize_capture,
 	scene_dump,
 	scene_parts,
@@ -59,11 +62,13 @@ tools!(
 	unions_scan,
 	variant_parts,
 	vertex_color_scan,
+	#[cfg(windows)]
 	vfx_big,
 	vfx_census,
 	vfx_dump,
 	vfx_fuzz,
 	vfx_groups,
+	#[cfg(windows)]
 	vfx_order,
 	vfx_solo,
 	vram_probe,

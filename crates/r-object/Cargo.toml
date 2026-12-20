@@ -45,7 +45,7 @@ rbx_dom_weak = "4.2.0"
 rbx_reflection = "7.0.0"
 rbx_reflection_database = "3.0.1"
 rbx_xml = "3.0.1"
-wgpu = { version = "27.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "dx12", "vulkan", "counters"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "counters"] }
 # Vulkan's memory budget (render::gpu::Gpu::vram): the ash wgpu-hal is built on
 ash = { version = "0.38", default-features = false }
 dhat = { version = "0.3", optional = true }
@@ -58,7 +58,12 @@ default = []
 x264 = []
 dhat-heap = ["dhat"]
 
+[target.'cfg(target_os = "android")'.dependencies]
+# Mali-G71 and other phone GPUs without a working Vulkan (R_OBJECT_BACKEND=gles)
+wgpu = { version = "27.0.1", default-features = false, features = ["gles"] }
+
 [target.'cfg(windows)'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }
 mimalloc = { version = "0.1.52", default-features = false }
 # mi_collect: the allocator's free pages given back once the service goes quiet (release_free_memory)
 libmimalloc-sys = { version = "0.1.49", default-features = false, features = ["extended"] }

@@ -23,8 +23,24 @@ entry and its only executable, stored with Unix mode 0755.
 | Windows x86_64 | `windows-latest` | the C runtime is built in, so no Visual C++ redistributable is needed |
 | Linux x86_64 | `ubuntu-22.04` | glibc 2.35 or later |
 | macOS arm64 | `macos-15` | renders through Metal and reads built-in content from `RobloxStudio.app` |
+| Android arm64 | none: built from source | Vulkan, or OpenGL ES with `R_OBJECT_BACKEND=gles`; draws the same as the other platforms |
 
-Other architectures have no release job. A release is published only after every platform builds and
+Android and other architectures have no release job. An Android build cross-compiles with the NDK's clang
+(API 30 here, for Android 11):
+
+```sh
+rustup target add aarch64-linux-android
+ndk=$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin
+export CC_aarch64_linux_android=$ndk/aarch64-linux-android30-clang
+export AR_aarch64_linux_android=$ndk/llvm-ar
+export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$CC_aarch64_linux_android
+cargo build --release --locked --target aarch64-linux-android --bin r-object
+```
+
+It runs from a shell such as Termux. The tools binary (`--example tools`, built the same way) checks with
+`tools gpu_probe` that the phone's GPU makes r-object's device and reads a frame back.
+
+A release is published only after every platform builds and
 passes its smoke test. The maintainers develop on Windows. Studio parity and system-memory admission
 need Windows. The GPU budget checks need a Vulkan driver with `VK_EXT_memory_budget`, so they run on
 Windows and Linux but not on Direct3D 12 or Metal.

@@ -59,7 +59,7 @@ Release binaries store caches and output state in your user cache directory; sou
 
 Requirements:
 - **Rust 1.90+**
-- **A GPU** supporting Vulkan, Direct3D 12, or Metal
+- **A GPU** supporting Vulkan, Direct3D 12, or Metal (on Android, Vulkan or OpenGL ES with storage buffers in vertex shaders; see [docs/building.md](docs/building.md#platforms))
 - **Optional:** A local Roblox Player or Studio installation (it does not need to be running). `r-object` reads built-in textures, skies, avatar meshes, and fonts from it, or from the `content` folder that `R_OBJECT_ROBLOX_CONTENT` names. Without it, `r-object` still renders: built-in skies are missing, and studs, classic heads, R6 bodies and the legacy effects' particles draw with simple art of its own.
 - **Optional:** Roblox Studio and a local Studio MCP bridge are needed only for `--studio` exports and the parity tools (`r-object compare`, `r-object studio`, `r-object cost --check`; see [docs/parity.md](docs/parity.md)). `ffmpeg`, `r-interface`, `r-engine`, and a Roblox [Open Cloud API key](docs/assets.md#open-cloud-api-key) are optional: `r-object` asks for every asset without a credential first and uses the key only for an asset that needs it. An account's cookie is never used unless you [turn it on](docs/assets.md#using-an-account). See [docs/building.md](docs/building.md) for details and Cargo feature flags.
 
