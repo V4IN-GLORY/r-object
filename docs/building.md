@@ -23,7 +23,7 @@ entry and its only executable, stored with Unix mode 0755.
 | Windows x86_64 | `windows-latest` | the C runtime is built in, so no Visual C++ redistributable is needed |
 | Linux x86_64 | `ubuntu-22.04` | glibc 2.35 or later |
 | macOS arm64 | `macos-15` | renders through Metal and reads built-in content from `RobloxStudio.app` |
-| Android arm64 | none: built from source | Vulkan, or OpenGL ES with `R_OBJECT_BACKEND=gles`; draws the same as the other platforms |
+| Android arm64 | none: built from source | Vulkan, or OpenGL ES with `R_OBJECT_BACKEND=gles`; draws with the lean mobile shaders, close to but not the same as the other platforms ([rendering.md](rendering.md#choices-of-our-own)) |
 
 Android and other architectures have no release job. An Android build cross-compiles with the NDK's clang
 (API 30 here, for Android 11):

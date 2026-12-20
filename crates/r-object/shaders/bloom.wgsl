@@ -28,6 +28,8 @@ struct BloomParams {
 @group(0) @binding(1) var<uniform> bloom: BloomParams;
 // fs_blur_add: the level the blurred one is added to
 @group(0) @binding(2) var addend: texture_2d<f32>;
+// fs_down_fast: linear clamp sampler for 4-tap bilinear downsampling on mobile GPUs
+@group(0) @binding(3) var bloom_sampler: sampler;
 
 // what Studio's bloom textures keep of a texel: R11G11B10 floats, rounded towards zero (6 mantissa
 // bits for red and green, 5 for blue), each level written once on the way down (fs_down) and once on
@@ -147,4 +149,43 @@ fn fs_blur_add(input_position: FullscreenOutput) -> @location(0) vec4<f32> {
 	// the blurred upsampled levels plus this level's own texels, weighted
 	let center = vec2<i32>(input_position.clip.xy);
 	return stored(tent(center) + textureLoad(addend, center, 0).rgb * bloom.blur.z);
+}
+
+// Single-tap extract when supersample == 1 (no footprint averaging needed).
+@fragment
+fn fs_extract_fast(input_position: FullscreenOutput) -> @location(0) vec4<f32> {
+	let size = vec2<i32>(textureDimensions(input));
+	let at = clamp(vec2<i32>(input_position.clip.xy), vec2<i32>(0), size - 1);
+	let mean = textureLoad(input, at, 0);
+	return vec4<f32>(min(mean.rgb * mean.rgb * bloom.source.x, vec3<f32>(bloom.source.z)), 1.0);
+}
+
+// fs_down for the mobile path: four bilinear taps over the same 4x4 footprint with the same separable weights
+// [outer, 0.5 - outer, 0.5 - outer, outer], weighing each tap's 2x2 average by its brightness where fs_down weighs
+// each texel. An approximation (the bright texels' share of a tap is averaged in), bounded by render::mobile_tests.
+@fragment
+fn fs_down_fast(input_position: FullscreenOutput) -> @location(0) vec4<f32> {
+	let size = vec2<f32>(textureDimensions(input));
+	let inv_size = 1.0 / size;
+	let j = floor(input_position.clip.xy);
+	let outer = bloom.blur.w;
+	let lo = (j * 2.0 + (0.5 - 2.0 * outer)) * inv_size;
+	let hi = (j * 2.0 + (1.5 + 2.0 * outer)) * inv_size;
+	let c00 = textureSampleLevel(input, bloom_sampler, vec2<f32>(lo.x, lo.y), 0.0).rgb;
+	let c10 = textureSampleLevel(input, bloom_sampler, vec2<f32>(hi.x, lo.y), 0.0).rgb;
+	let c01 = textureSampleLevel(input, bloom_sampler, vec2<f32>(lo.x, hi.y), 0.0).rgb;
+	let c11 = textureSampleLevel(input, bloom_sampler, vec2<f32>(hi.x, hi.y), 0.0).rgb;
+	let fw = bloom.footprint.w;
+	let fz = bloom.footprint.z;
+	let w00 = 1.0 / (1.0 + fw * brightness(c00, fz));
+	let w10 = 1.0 / (1.0 + fw * brightness(c10, fz));
+	let w01 = 1.0 / (1.0 + fw * brightness(c01, fz));
+	let w11 = 1.0 / (1.0 + fw * brightness(c11, fz));
+	var color = (c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / (w00 + w10 + w01 + w11);
+	if (bloom.source.w > 0.5) {
+		let peak = brightness(color, bloom.source.w - 1.0);
+		let excess = max(peak - bloom.source.y, 0.0);
+		color = select(vec3<f32>(0.0), color * (excess / peak), peak > 1e-5);
+	}
+	return stored(color);
 }

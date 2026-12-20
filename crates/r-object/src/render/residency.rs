@@ -278,7 +278,7 @@ impl Renderer {
 		let by_texels: Vec<&DrawItem> = draws.iter().copied().filter(|draw| draw.write_depth).collect();
 		if samples > 1 && !by_texels.is_empty() {
 			if super::ambient_occlusion_enabled() && super::view_quality(request, &scene.environment).ambient_occlusion && scene.environment.viewport.is_none() {
-				let ((width, height), samples) = super::ao::AoTargets::size(render.0, render.1);
+				let ((width, height), samples) = super::ao::AoTargets::size(render.0, render.1, self.mobile_fast);
 				rasters.push(Raster { width, height, samples, draws: by_texels.iter().copied().filter(|draw| !draw.highlight_only).collect() });
 			}
 			rasters.push(Raster { width: render.0, height: render.1, samples: 1, draws: by_texels });

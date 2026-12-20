@@ -198,6 +198,8 @@ mod gaps_tests;
 #[cfg(test)]
 mod glass_tests;
 #[cfg(test)]
+mod mobile_tests;
+#[cfg(test)]
 mod local_light_tests;
 #[cfg(test)]
 mod sun_shadow_tests;
@@ -698,6 +700,69 @@ struct InstanceData {
 	cluster_high: [f32; 4],
 }
 
+/// `R_OBJECT_MOBILE_FAST=1`, and always on Android: lean shaders where they cover what a view draws (mesh.wgsl
+/// `fs_opaque_simple`, sky.wgsl `fs_sky_simple`, bloom.wgsl `fs_extract_fast` and `fs_down_fast`, resolve.wgsl
+/// `fs_resolve_opaque`), the occlusion at [`ao::MOBILE_HEIGHT`] with one sample, and the legacy path. A phone's GPU
+/// spills registers on the full shaders (Mali-G71: 154 ms a frame for 8 parts, 30 ms lean). It draws differently from
+/// Studio (docs/rendering.md "Choices of our own"), so a service started with it serves only clients that set it
+/// (service::changes_output); a desktop with it draws what the phone does.
+pub(crate) fn mobile_fast_from_env() -> bool {
+	cfg!(target_os = "android") || std::env::var("R_OBJECT_MOBILE_FAST").is_ok_and(|value| value == "1")
+}
+
+/// The texture flags `fs_opaque_simple` draws as `fs_opaque` does: maps, a material's tiling, vertex colours, how its
+/// normal maps and colours are stored, and a texture's alpha where it is ignored. A draw with any other flag (one
+/// added later too) draws with the full shader.
+const SIMPLE_OPAQUE_FLAGS: u32 = TEX_COLOR | TEX_NORMAL | TEX_METALNESS | TEX_ROUGHNESS | TEX_MATERIAL | TEX_VERTEX_COLOR | TEX_VERTEX_TINT | TEX_NORMAL_DXT5NM | TEX_NORMAL_RG | TEX_SRGB | TEX_ALPHA_IGNORED;
+
+/// Whether `fs_opaque_simple` draws an opaque instance as `fs_opaque` would (within the render test's bounds,
+/// `mobile_tests`): standard shading, or Neon without maps (its full branch applies them first); only
+/// [`SIMPLE_OPAQUE_FLAGS`]; no surface types (studs and the rest, a SpecialMesh's too: the lean shader reads no
+/// surface atlas); no Reflectance, far tiling, Foil lobe or detail normals.
+fn is_simple_opaque(instance: &InstanceData) -> bool {
+	let [shading, textures, surfaces, _] = instance.flags;
+	let maps = textures & (TEX_COLOR | TEX_NORMAL | TEX_METALNESS | TEX_ROUGHNESS) != 0;
+	let shaded = match shading {
+		materials::SHADING_STANDARD => true,
+		materials::SHADING_NEON => !maps,
+		_ => false,
+	};
+	shaded && textures & !SIMPLE_OPAQUE_FLAGS == 0 && surfaces == 0 && instance.params[2] == 0.0 && instance.texture[0] == 0.0 && instance.lobe[0] == 0.0 && instance.lobe[2] == 0.0
+}
+
+/// Whether a view's opaque parts can draw with `fs_opaque_simple` (those [`is_simple_opaque`], their bounding spheres
+/// `simple_bounds`): it covers no local lights, Atmosphere or ViewportFrame, and shades every part at the high quality,
+/// per pixel, with no sun on the faces turned from it, so each of those parts must lie wholly within the quality's
+/// radii (`Frame.quality_shading`, `quality_focus`): the high quality's from the camera, the per-pixel one from the camera
+/// and from the focus (either may be the one measured from: [`EYE_TIERS`]), the faces turned from the sun's from the focus.
+/// Unbounded radii (held to 1e9 studs) hold every part; at level 21 the per-pixel radius is 1,200 studs and the
+/// back-light one 599.5, so a view reaching past them draws its parts the full way.
+fn lean_opaque_view(frame: &FrameUniform, simple_bounds: impl IntoIterator<Item = (Vec3, f32)>) -> bool {
+	let camera = Vec3::new(frame.camera_position[0], frame.camera_position[1], frame.camera_position[2]);
+	let focus = Vec3::new(frame.quality_focus[0], frame.quality_focus[1], frame.quality_focus[2]);
+	let (high_quality, per_pixel, back_light) = (frame.quality_shading[0], frame.quality_shading[2], frame.quality_focus[3]);
+	let within = |(center, radius): (Vec3, f32)| {
+		let (from_camera, from_focus) = (center.distance(camera) + radius, center.distance(focus) + radius);
+		from_camera < high_quality && from_camera < per_pixel && from_focus < per_pixel && from_focus < back_light
+	};
+	frame.counts[0] == 0 && frame.atmosphere[3] == 0.0 && frame.counts[3] & 8 == 0 && simple_bounds.into_iter().all(within)
+}
+
+/// Which lean mobile shaders a view draws with ([`mobile_fast_from_env`]), decided before its pipelines are listed so
+/// that a phone makes the ones it draws with and none of the full ones they stand in for.
+#[derive(Clone, Copy, Default)]
+struct LeanView {
+	/// the opaque parts [`is_simple_opaque`] ([`lean_opaque_view`])
+	opaque: bool,
+	/// the sky without stars, clouds or an Atmosphere's haze
+	sky: bool,
+	/// the bloom's extract from a view without supersampling: one load, nothing to average
+	bloom_extract: bool,
+	bloom_down: bool,
+	/// the display transform without supersampling or effects past the bloom ([`ResolveUniform::pipeline`])
+	resolve: bool,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct LightData {
@@ -790,6 +855,20 @@ struct ResolveUniform {
 	bloom: [f32; 4],
 	/// x 1 with SunRaysEffect's rays to add, y 1 to show non-finite light in magenta (`R_OBJECT_NAN_CHECK`)
 	rays: [f32; 4],
+}
+
+impl ResolveUniform {
+	/// The display transform's pipeline: on the mobile path `fs_resolve_opaque` where it draws what `fs_resolve` would
+	/// (no supersampling, the tone curve, an opaque background, no colour correction's saturation, sun rays, NaN check
+	/// or glow of its own).
+	fn pipeline(&self, mobile: bool) -> Key {
+		let [_, curve, samples, alpha_mode] = self.params;
+		if mobile && samples == 1.0 && curve == 1.0 && alpha_mode == 0.0 && self.correction[3] == 0.0 && self.rays[..3] == [0.0; 3] {
+			Key::ResolveOpaque
+		} else {
+			Key::Resolve
+		}
+	}
 }
 
 #[repr(C)]
@@ -2238,6 +2317,8 @@ pub struct Renderer {
 	pub assets: r_object_assets::Assets,
 	inner: Arc<RendererInner>,
 	stream: Option<Arc<streaming::Loads>>,
+	/// Draws with the lean mobile shaders where they cover a view ([`mobile_fast_from_env`]), on the legacy path
+	mobile_fast: bool,
 }
 
 struct CachedCostMesh {
@@ -2502,6 +2583,8 @@ struct DrawItem {
 	/// Drawn into the ambient occlusion's depth and normals when opaque (not a joint's pin and disc:
 	/// [`Renderer::push_joints`])
 	occludes: bool,
+	/// Eligible for the lean mobile opaque pipeline (`fs_opaque_simple`).
+	simple_opaque: bool,
 }
 
 impl DrawItem {
@@ -2518,8 +2601,8 @@ impl DrawItem {
 			&& runs
 			&& self.indices == other.indices
 			&& self.instance == other.instance
-			&& (self.transparent, self.double_sided, self.casts_shadow, self.casts_light_shadow, self.shadow_cutout, self.decal, self.forcefield, self.write_depth, self.glass, self.highlight_only, self.occludes)
-				== (other.transparent, other.double_sided, other.casts_shadow, other.casts_light_shadow, other.shadow_cutout, other.decal, other.forcefield, other.write_depth, other.glass, other.highlight_only, other.occludes)
+			&& (self.transparent, self.double_sided, self.casts_shadow, self.casts_light_shadow, self.shadow_cutout, self.decal, self.forcefield, self.write_depth, self.glass, self.highlight_only, self.occludes, self.simple_opaque)
+				== (other.transparent, other.double_sided, other.casts_shadow, other.casts_light_shadow, other.shadow_cutout, other.decal, other.forcefield, other.write_depth, other.glass, other.highlight_only, other.occludes, other.simple_opaque)
 			&& self.on_top == other.on_top
 			&& self.center.to_array().map(f32::to_bits) == other.center.to_array().map(f32::to_bits)
 			&& self.bound.0.to_array().map(f32::to_bits) == other.bound.0.to_array().map(f32::to_bits)
@@ -2566,6 +2649,9 @@ impl DrawItem {
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub(crate) struct DrawFamilies {
 	opaque: [bool; 2],
+	/// of the opaque parts, those `fs_opaque_simple` can draw ([`is_simple_opaque`]), and the rest
+	simple_opaque: [bool; 2],
+	full_opaque: [bool; 2],
 	occluding: [bool; 2],
 	covered: [bool; 2],
 	cutouts: [bool; 2],
@@ -2587,6 +2673,8 @@ impl DrawFamilies {
 				families.decals[draw.mesh.bind.is_some() as usize] |= !draw.transparent;
 			} else if !draw.transparent {
 				families.opaque[side] = true;
+				families.simple_opaque[side] |= draw.simple_opaque;
+				families.full_opaque[side] |= !draw.simple_opaque;
 				families.occluding[side] |= draw.occludes;
 			} else if (!draw.highlight_only || draw.glass) && !(coverage && draw.write_depth) {
 				families.glass[side] |= draw.glass;
@@ -2597,13 +2685,16 @@ impl DrawFamilies {
 		families
 	}
 
-	/// The main pass's pipelines for them, and the opaque parts' depth's when the view draws it (`scene_depth`).
-	fn keys(&self, samples: u32, scene_depth: bool, keys: &mut Vec<Key>) {
+	/// The main pass's pipelines for them, and the opaque parts' depth's when the view draws it (`scene_depth`);
+	/// `lean_opaque`: the opaque parts it can draw with `fs_opaque_simple` do ([`LeanView`]).
+	fn keys(&self, samples: u32, scene_depth: bool, lean_opaque: bool, keys: &mut Vec<Key>) {
 		// (`flag`: the double-sided parts', or the decals' on posed skinned meshes)
 		for (index, flag) in [false, true].into_iter().enumerate() {
 			let depth_cutout = if samples > 1 { Key::SceneDepthCoverage(flag) } else { Key::SceneDepthCutout(flag) };
+			let (simple, full) = if lean_opaque { (self.simple_opaque[index], self.full_opaque[index]) } else { (false, self.opaque[index]) };
 			let of_side = [
-				(self.opaque[index], Key::Opaque(samples, flag)),
+				(full, Key::Opaque(samples, flag)),
+				(simple, Key::OpaqueSimple(samples, flag)),
 				(self.covered[index], Key::Coverage(samples, flag)),
 				(self.glass[index], Key::Glass(samples, flag)),
 				(self.blended[index], Key::Transparent(samples, flag)),
@@ -3863,6 +3954,7 @@ impl Renderer {
 			gpu,
 			assets,
 			stream: None,
+			mobile_fast: mobile_fast_from_env(),
 			inner: Arc::new(RendererInner {
 				pipelines,
 				defaults,
@@ -4075,7 +4167,13 @@ impl Renderer {
 	/// A view of this renderer sharing the GPU device, pipelines and every GPU cache, using `assets`
 	/// for asset lookups (e.g. an offline handle on one shared render service).
 	pub fn with_assets(&self, assets: r_object_assets::Assets) -> Self {
-		Self { gpu: self.gpu.clone(), assets, inner: self.inner.clone(), stream: None }
+		Self { gpu: self.gpu.clone(), assets, inner: self.inner.clone(), stream: None, mobile_fast: self.mobile_fast }
+	}
+
+	/// This renderer drawing with the lean mobile shaders or without them, whatever `R_OBJECT_MOBILE_FAST` says: its
+	/// pipelines and caches shared.
+	pub fn with_mobile_fast(&self, mobile_fast: bool) -> Self {
+		Self { gpu: self.gpu.clone(), assets: self.assets.clone(), inner: self.inner.clone(), stream: self.stream.clone(), mobile_fast }
 	}
 
 	/// A texture a view handed out ([`ViewRequest::texture`]) that its holder is done with: a later
@@ -4455,7 +4553,8 @@ impl Renderer {
 	/// supports it (a software adapter such as a CI runner's WARP does not), `R_OBJECT_GPU_DRIVEN` allows it, and the bindless
 	/// tables and their layout were made.
 	pub(super) fn draws_gpu_driven(&self) -> bool {
-		self.gpu.supports_gpu_driven()
+		!self.mobile_fast
+			&& self.gpu.supports_gpu_driven()
 			&& indirect::gpu_driven_enabled()
 			&& self.bindless.is_some()
 			&& self.cutout_bindless.is_some()
@@ -7182,6 +7281,7 @@ impl Renderer {
 					highlight_only: false,
 					on_top: part.adorned.and_then(|adorned| adorned.on_top),
 					occludes: true,
+					simple_opaque: false,
 				});
 			}
 			// an invisible part draws nothing, but a Highlight on it still draws (an invisible Glass part:
@@ -7421,6 +7521,7 @@ impl Renderer {
 				highlight_only: highlight_only || part.shadow_only,
 				on_top,
 				occludes: !adornment && !piece,
+				simple_opaque: !transparent && instances.get(index as usize).is_some_and(is_simple_opaque),
 			});
 			let draws_before_joints = draws.len();
 			if !highlight_only && !part.shadow_only {
@@ -7508,6 +7609,7 @@ impl Renderer {
 					// the client's occlusion leaves joints out: the face round a pin stays as bright as the
 					// rest of it, and the pin as its top (geo1 top and side views: 182 and 127 to the edge)
 					occludes: false,
+					simple_opaque: false,
 				});
 			}
 		}
@@ -9390,7 +9492,7 @@ impl Renderer {
 				view_formats: &[],
 			})
 		});
-		let ao_targets = ao_on.then(|| ao::AoTargets::new(lease, render_width, render_height, ao_history, self.ao_keeps.load(std::sync::atomic::Ordering::Relaxed)));
+		let ao_targets = ao_on.then(|| ao::AoTargets::new(lease, render_width, render_height, ao_history, self.ao_keeps.load(std::sync::atomic::Ordering::Relaxed), self.mobile_fast));
 		// the opaque parts' depth taken from the occlusion's prepass where it draws them 4 samples a pixel at
 		// the view's size: each pixel's first sample, a part of a pixel off the middle the depth pass draws, so an edge can
 		// read a pixel apart (ao::AoTargets::encode). The depth pass is left to draw the parts the prepass does not (a
@@ -9554,6 +9656,37 @@ impl Renderer {
 		let bloom = bloom::bloom_parameters(environment, &quality, width, height);
 		let bloom_count = bloom.level_count();
 		let bloom_on = request.bloom && request.linear_scale.is_none() && bloom_count > 0 && environment.viewport.is_none();
+		let (mut correction, tint) = color_correction(environment);
+		// calibration: the exposed radiance as it is, scaled, without the tone curve
+		let (exposure, tonemapper) = match request.linear_scale {
+			Some(scale) => {
+				correction[3] = 0.0;
+				(frame.environment[2] * scale, 0.0)
+			}
+			// a ViewportFrame shows its radiance as it is, clipped (notes/render.md "ViewportFrames")
+			None if environment.viewport.is_some() => (frame.environment[2], 0.0),
+			None => (frame.environment[2], tone_curve(environment)),
+		};
+		let own_glow = if request.bloom && request.linear_scale.is_none() && environment.viewport.is_none() { bloom.own } else { 0.0 };
+		// (the bloom's weight and texel once its levels are set up)
+		let mut resolve_uniform = ResolveUniform {
+			params: [exposure, tonemapper, supersample as f32, match request.background {
+				Background::Transparent => 1.0,
+				Background::Frame { .. } => 2.0,
+				_ => 0.0,
+			}],
+			correction,
+			tint,
+			bloom: [1.0, 1.0, if bloom_on { 1.0 } else { 0.0 }, bloom.cap],
+			rays: [if sun_rays.is_some() && scene_depth.is_some() { 1.0 } else { 0.0 }, if nan_check() { 1.0 } else { 0.0 }, own_glow, bloom.threshold],
+		};
+		let lean = LeanView {
+			opaque: self.mobile_fast && lean_opaque_view(&frame, visible_draws.iter().filter(|draw| draw.simple_opaque && !draw.transparent && !draw.decal).map(|draw| draw.bound)),
+			sky: self.mobile_fast && sky_uniform.stars[0] < 0.5 && !drawn_clouds && sky_uniform.haze[3] < 0.5,
+			bloom_extract: self.mobile_fast && supersample == 1,
+			bloom_down: self.mobile_fast,
+			resolve: resolve_uniform.pipeline(self.mobile_fast) == Key::ResolveOpaque,
+		};
 		// the pipelines the passes from here on draw with, made side by side where this view is the first
 		// the device draws with them (Pipelines::ensure): the occlusion's, the opaque parts' depth's, the main
 		// pass's for the parts in view, the bloom's and the resolve. The rest (the effects', a window's opaque
@@ -9561,10 +9694,10 @@ impl Renderer {
 		{
 			let wanted_for = |families: &DrawFamilies| {
 				let mut wanted = pipelines::Wanted::default();
-				families.keys(samples, scene_depth.is_some(), &mut wanted.keys);
-				wanted.keys.extend([Key::Sky(samples), Key::Resolve]);
+				families.keys(samples, scene_depth.is_some(), lean.opaque, &mut wanted.keys);
+				wanted.keys.extend([if lean.sky { Key::SkySimple(samples) } else { Key::Sky(samples) }, if lean.resolve { Key::ResolveOpaque } else { Key::Resolve }]);
 				if bloom_on {
-					wanted.keys.extend([Key::BloomExtract, Key::BloomDown]);
+					wanted.keys.extend([if lean.bloom_extract { Key::BloomExtractFast } else { Key::BloomExtract }, if lean.bloom_down { Key::BloomDownFast } else { Key::BloomDown }]);
 					if bloom_count > 1 {
 						wanted.keys.extend([Key::BloomUp, Key::BloomBlur, Key::BloomBlurAdd]);
 					}
@@ -9920,10 +10053,25 @@ impl Renderer {
 				}
 				sums.push(bloom_views.len() - 2);
 			}
-			bloom_steps.push((step(&bloom_source, None, uniform(false, [0.0; 4])), self.pipelines.get(Key::BloomExtract), 0, "bloom extract"));
+			bloom_steps.push((step(&bloom_source, None, uniform(false, [0.0; 4])), self.pipelines.get(if lean.bloom_extract { Key::BloomExtractFast } else { Key::BloomExtract }), 0, "bloom extract"));
 			let mut previous = 0;
 			for (index, &(level, _)) in levels.iter().enumerate() {
-				bloom_steps.push((step(&bloom_views[previous], None, uniform(index == 0, [0.0, 0.0, 0.0, bloom.taps[index]])), self.pipelines.get(Key::BloomDown), level, "bloom down"));
+				let down = uniform(index == 0, [0.0, 0.0, 0.0, bloom.taps[index]]);
+				if lean.bloom_down {
+					let buffer = lease.buffer("bloom", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&down));
+					let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+						label: Some("bloom fast"),
+						layout: &self.pipelines.bloom_fast_layout,
+						entries: &[
+							wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&bloom_views[previous]) },
+							wgpu::BindGroupEntry { binding: 1, resource: buffer.as_entire_binding() },
+							wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&self.defaults.linear_sampler) },
+						],
+					});
+					bloom_steps.push((group, self.pipelines.get(Key::BloomDownFast), level, "bloom down"));
+				} else {
+					bloom_steps.push((step(&bloom_views[previous], None, down), self.pipelines.get(Key::BloomDown), level, "bloom down"));
+				}
 				previous = level;
 			}
 			// the last level enters with its weight
@@ -9940,29 +10088,9 @@ impl Renderer {
 			(bloom_output, bloom_weight) = (upper, weight);
 		}
 		spans.mark("post setup");
-		let (mut correction, tint) = color_correction(environment);
-		// calibration: the exposed radiance as it is, scaled, without the tone curve
-		let (exposure, tonemapper) = match request.linear_scale {
-			Some(scale) => {
-				correction[3] = 0.0;
-				(frame.environment[2] * scale, 0.0)
-			}
-			// a ViewportFrame shows its radiance as it is, clipped (notes/render.md "ViewportFrames")
-			None if environment.viewport.is_some() => (frame.environment[2], 0.0),
-			None => (frame.environment[2], tone_curve(environment)),
-		};
-		let own_glow = if request.bloom && request.linear_scale.is_none() && environment.viewport.is_none() { bloom.own } else { 0.0 };
-		let resolve_uniform = ResolveUniform {
-			params: [exposure, tonemapper, supersample as f32, match request.background {
-				Background::Transparent => 1.0,
-				Background::Frame { .. } => 2.0,
-				_ => 0.0,
-			}],
-			correction,
-			tint,
-			bloom: [bloom_weight, bloom_texel, if bloom_on { 1.0 } else { 0.0 }, bloom.cap],
-			rays: [if rays_view.is_some() { 1.0 } else { 0.0 }, if nan_check() { 1.0 } else { 0.0 }, own_glow, bloom.threshold],
-		};
+		resolve_uniform.bloom[0] = bloom_weight;
+		resolve_uniform.bloom[1] = bloom_texel;
+		debug_assert_eq!(resolve_uniform.rays[0] == 1.0, rays_view.is_some());
 		let resolve_buffer = lease.buffer("resolve params", wgpu::BufferUsages::UNIFORM, bytemuck::bytes_of(&resolve_uniform));
 		let resolve_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
 			label: Some("resolve"),
@@ -10429,16 +10557,45 @@ impl Renderer {
 			} else {
 				for double_sided in [false, true] {
 					// (a pipeline no part in view draws with is not made: Pipelines::get)
-					let mut sided = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided).peekable();
-					if sided.peek().is_none() {
-						continue;
+					if lean.opaque {
+						let mut simple = visible_draws
+							.iter()
+							.copied()
+							.filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided && draw.simple_opaque)
+							.peekable();
+						if simple.peek().is_some() {
+							pass.set_pipeline(self.pipelines.opaque_simple(samples, double_sided));
+							let mut runs = runs::Runs::new(1);
+							for draw in simple {
+								runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+							}
+							runs.finish(&mut pass);
+						}
+						let mut full = visible_draws
+							.iter()
+							.copied()
+							.filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided && !draw.simple_opaque)
+							.peekable();
+						if full.peek().is_some() {
+							pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
+							let mut runs = runs::Runs::new(1);
+							for draw in full {
+								runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+							}
+							runs.finish(&mut pass);
+						}
+					} else {
+						let mut sided = visible_draws.iter().copied().filter(|draw| !draw.transparent && !draw.decal && draw.double_sided == double_sided).peekable();
+						if sided.peek().is_none() {
+							continue;
+						}
+						pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
+						let mut runs = runs::Runs::new(1);
+						for draw in sided {
+							runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
+						}
+						runs.finish(&mut pass);
 					}
-					pass.set_pipeline(self.pipelines.opaque(samples, double_sided));
-					let mut runs = runs::Runs::new(1);
-					for draw in sided {
-						runs.draw(&mut pass, &draw.mesh.vertex_buffer, &draw.mesh.index_buffer, draw.indices.clone(), draw.instance, Some(groups.of(&draw.material)));
-					}
-					runs.finish(&mut pass);
 				}
 				// a SurfaceAppearance in AlphaMode Transparency on a part at Transparency 0 covers its texels'
 				// alpha's share of the samples, opaque, with its depth: the sky, the parts, particles and
@@ -10462,7 +10619,7 @@ impl Renderer {
 			}
 			profile.end(&mut pass, mesh_time);
 			let sky_time = profile.start(&mut pass, "main sky");
-			pass.set_pipeline(self.pipelines.sky(samples));
+			pass.set_pipeline(if lean.sky { self.pipelines.sky_simple(samples) } else { self.pipelines.sky(samples) });
 			pass.set_bind_group(0, &sky_group, &[]);
 			pass.draw(0..3, 0..1);
 			pass.set_bind_group(0, opaque_group.as_ref().unwrap_or(&frame_group), &[]);
@@ -10721,7 +10878,7 @@ impl Renderer {
 				timestamp_writes: profile.pass("resolve"),
 				occlusion_query_set: None,
 			});
-			pass.set_pipeline(self.pipelines.get(Key::Resolve));
+			pass.set_pipeline(self.pipelines.get(if lean.resolve { Key::ResolveOpaque } else { Key::Resolve }));
 			pass.set_bind_group(0, &resolve_group, &[]);
 			pass.draw(0..3, 0..1);
 		}

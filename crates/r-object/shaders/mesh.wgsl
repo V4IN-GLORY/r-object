@@ -1461,6 +1461,146 @@ fn fs_opaque(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> 
 	return vec4<f32>(sqrt(max(color, vec3<f32>(0.0))) * alpha, alpha);
 }
 
+// fs_opaque for the mobile path (render::mobile_fast_from_env; Mali-G71 spills registers on the full shader): the
+// draws render::is_simple_opaque lets through, in views render::lean_opaque_view lets through (no local lights,
+// Atmosphere or ViewportFrame; every part at the high quality, per pixel). Anything else draws with fs_opaque, so
+// this reads no surface atlas, TintMask or Neon map. Material maps go through mat_sample_grad, an approximation of the
+// measured Studio mip blend fs_opaque applies; render::mobile_tests bounds the difference.
+@fragment
+fn fs_opaque_simple(input: VertexOutput, @builtin(front_facing) front_facing: bool) -> @location(0) vec4<f32> {
+	let instance = instances[input.instance];
+	let flags = instance.flags.y;
+	let shading = instance.flags.x;
+	var base = instance.color.rgb;
+	if ((flags & TEX_VERTEX_TINT) != 0u) {
+		base *= input.color.rgb * input.color.rgb;
+	}
+	if ((flags & TEX_VERTEX_COLOR) != 0u) {
+		base = input.color.rgb * input.color.rgb;
+	}
+	if (shading == SHADING_NEON) {
+		var c = base * base * instance.params.w + frame.ambient.w;
+		if (frame.fog.z > 0.5) {
+			c = linear_fog(frame, input.world_position, c, 0.0);
+		}
+		c = min(c, vec3<f32>(EXPOSED_CAP / frame.environment.z));
+		return vec4<f32>(sqrt(max(c, vec3<f32>(0.0))), 1.0);
+	}
+	var roughness = clamp(instance.params.x, 0.0, 1.0);
+	var metalness = instance.params.y;
+	let gn = normalize(input.world_normal) * select(-1.0, 1.0, front_facing);
+	var n = gn;
+
+	if ((flags & (TEX_COLOR | TEX_NORMAL | TEX_METALNESS | TEX_ROUGHNESS)) != 0u) {
+		let mf = material_frame(input, instance);
+		let tiles = mf.studs / max(instance.size.w, 1e-3);
+		let uv = select(input.uv, tiles + instance.tiling.xy, (flags & TEX_MATERIAL) != 0u);
+		let dx = dpdx(uv);
+		let dy = dpdy(uv);
+		if ((flags & TEX_COLOR) != 0u) {
+			let raw = mat_sample_grad(input.instance, MAT_COLOR, uv, dx, dy);
+			var dec = raw.rgb * raw.rgb;
+			if ((flags & TEX_SRGB) != 0u) {
+				dec = srgb_to_linear(raw.rgb);
+			}
+			let tex = dec * TEXTURE_ALBEDO_SCALE;
+			base *= tex;
+		}
+		if ((flags & TEX_ROUGHNESS) != 0u) {
+			roughness = clamp(mat_sample_grad(input.instance, MAT_ROUGHNESS, uv, dx, dy).r, 0.0, 1.0);
+		}
+		if ((flags & TEX_METALNESS) != 0u) {
+			metalness = mat_sample_grad(input.instance, MAT_METALNESS, uv, dx, dy).r;
+		}
+		if ((flags & TEX_NORMAL) != 0u) {
+			let ns = mat_sample_grad(input.instance, MAT_NORMAL, uv, dx, dy);
+			var nv = ns.xyz * NORMAL_RANGE - 1.0;
+			if ((flags & (TEX_NORMAL_DXT5NM | TEX_NORMAL_RG)) != 0u) {
+				let xy = select(ns.rg, vec2<f32>(ns.a, ns.g), (flags & TEX_NORMAL_DXT5NM) != 0u) * NORMAL_RANGE - 1.0;
+				nv = vec3<f32>(xy, sqrt(saturate(1.0 - dot(xy, xy))));
+			}
+			if ((flags & TEX_MATERIAL) != 0u) {
+				nv = vec3<f32>(nv.xy * instance.specular.w, nv.z);
+			}
+			var t = normalize(input.world_tangent.xyz - n * dot(n, input.world_tangent.xyz));
+			var b = cross(n, t) * input.world_tangent.w;
+			if ((flags & TEX_MATERIAL) != 0u && dot(mf.u_axis, mf.u_axis) > 0.5) {
+				let u_w = (instance.model * vec4<f32>(mf.u_axis, 0.0)).xyz;
+				let up_w = (instance.model * vec4<f32>(mf.up_axis, 0.0)).xyz;
+				t = normalize(u_w - n * dot(n, u_w) + vec3<f32>(1e-6, 0.0, 0.0));
+				b = cross(n, t) * select(-1.0, 1.0, dot(cross(n, t), up_w) >= 0.0);
+			}
+			n = normalize(t * nv.x + b * nv.y + n * nv.z);
+		}
+	}
+
+	let fade = specular_fade(input.world_position);
+	let spec_scale = frame.environment.y;
+	let eff_metal = fade.y * metalness * spec_scale;
+	let sky_spec = fade.x * spec_scale;
+	let f0 = mix(vec3<f32>(instance.specular.x), base, eff_metal);
+
+	var surface: Surface;
+	surface.albedo = base;
+	surface.alpha = 1.0;
+	surface.normal = n;
+	surface.roughness = roughness;
+	surface.metalness = eff_metal;
+	surface.emissive = vec3<f32>(0.0);
+	surface.f0 = instance.specular.x;
+	surface.specular_f0 = f0;
+	surface.sky_share = select(sky_spec, 0.0, (flags & (TEX_MATERIAL | TEX_COLOR)) == (TEX_MATERIAL | TEX_COLOR));
+	surface.diffuse_weight = (1.0 - eff_metal) * (vec3<f32>(1.0) - sky_spec * f0);
+	surface.glossy = 1.0;
+
+	let v = normalize(frame.camera_position.xyz - input.world_position);
+	let lg = light_grid_sky(input.world_position, gn);
+	let sky_open = lg.x;
+	let shadow = sun_shade(input.world_position, gn) * cloud_sun(input.world_position);
+	// shade's sun: a part with no textures takes its widened highlight (render::materials SUN_PEAK_WIDEN)
+	var sun_surface = surface;
+	var sun_peak = 0.0;
+	if ((flags & (TEX_COLOR | TEX_NORMAL | TEX_METALNESS | TEX_ROUGHNESS | TEX_MATERIAL)) == 0u) {
+		sun_surface.roughness = sqrt(min(sun_surface.roughness * sun_surface.roughness + LOCAL_LIGHT_WIDEN * (1.0 - saturate(frame.environment.y)), 1.0));
+		sun_peak = SUN_PEAK_WIDEN * saturate(frame.environment.y);
+	}
+	var color = direct_light(sun_surface, n, v, frame.sun_direction.xyz, frame.sun_color.rgb * shadow, 0.0, false, 1.0, sun_peak).light;
+	let away = -dot(n, frame.sun_direction.xyz);
+	if (away > 0.0) {
+		color += surface.diffuse_weight * base / PI * away * frame.color_shift_bottom.rgb;
+	}
+	let n_dot_v = max(dot(n, v), 1e-4);
+	let flat_amb = flat_ambient_light(lg);
+	var occ = textureSampleLevel(ambient_occlusion, linear_sampler, input.clip.xy * frame.viewport.zw, 0.0).r;
+	var sky_occ = occ;
+	if ((frame.counts.w & 2u) != 0u) {
+		sky_occ = 1.0 - SOFT_SKY_OCCLUSION * (1.0 - occ);
+		occ = 1.0 - SOFT_OCCLUSION * (1.0 - occ);
+	}
+	occ = mix(1.0, occ, frame.outdoor_ambient.w);
+	sky_occ = mix(1.0, sky_occ, frame.outdoor_ambient.w);
+	color += max(base * flat_amb * occ, vec3<f32>(frame.ambient.w));
+
+	let sky_reach = LIGHT_GRID_SPECULAR_FLOOR + (1.0 - LIGHT_GRID_SPECULAR_FLOOR) * sky_open * frame.light_grid_scale.w;
+	let lod = min(SPECULAR_LOD_BIAS + SPECULAR_LOD_SCALE * roughness, frame.environment.w);
+	let brdf = textureSampleLevel(brdf_lut, linear_sampler, vec2<f32>((lod + SKY_FRESNEL_LOD_OFFSET) / frame.environment.w, n_dot_v), 0.0).rg;
+	let sky_fresnel = (f0 * brdf.x + brdf.y) / max(brdf.x + brdf.y, 1e-4);
+	let sky_irr = mix(LIGHT_GRID_SKY_CLOSED, sky_light(frame, n), sky_open);
+	let sky_kd = (1.0 - eff_metal) * (vec3<f32>(1.0) - sky_spec * sky_fresnel);
+	color += sky_kd * base * sky_irr * (frame.environment.x * sky_occ);
+
+	let r = reflect(-v, n);
+	let pref = textureSampleLevel(environment_map, linear_sampler, r, lod).rgb;
+	var spec = pref * frame.sky_specular_colour.rgb * sky_fresnel * sky_spec * sky_reach;
+	spec += (LIGHT_GRID_SPECULAR_CLOSED - LIGHT_GRID_SPECULAR_FLOOR * pref * frame.sky_specular_colour.rgb) * (sky_fresnel * sky_spec * (1.0 - sky_open));
+	color += spec + base * instance.params.w;
+	if (frame.fog.z > 0.5) {
+		color = linear_fog(frame, input.world_position, color, 0.0);
+	}
+	color = min(color, vec3<f32>(EXPOSED_CAP / frame.environment.z));
+	return vec4<f32>(sqrt(max(color, vec3<f32>(0.0))), 1.0);
+}
+
 // A Glass MeshPart in the world shows the sky along the view in 1 - a of its place, a its FileMesh's vertex
 // alpha, whatever lies behind it (render::TEX_GLASS_VERTEX_SKY)
 fn glass_vertex_sky(input: VertexOutput, color: vec3<f32>) -> vec3<f32> {

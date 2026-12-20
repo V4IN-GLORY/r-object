@@ -20,6 +20,9 @@ const RADIUS: f32 = 34.3;
 /// The AO runs at about this many pixels tall (an integer fraction of the render), whatever the
 /// render's size: every pixel of the capture's view; the disk keeps its size in the render's pixels.
 const WORKING_HEIGHT: f32 = 1116.0;
+/// The same on the mobile path (render::mobile_fast_from_env): a quarter of the pixels of a 720p view, its contact
+/// shading still soft (a Galaxy A30's 1280 x 720 turntable, SSIM 0.999 against the full path's)
+pub const MOBILE_HEIGHT: f32 = 360.0;
 /// A = max(0, 1 - STRENGTH mean(max(0, v^.n - BIAS) (f^2 + TAIL (1 - |P - C|^4 / TAIL_RANGE^4) (1 - f)^2 (1 - r / RADIUS)))),
 /// f = 1 - |P - C|^2 / RANGE^2, r the sample's distance from the pixel in the disk, each bracket at least 0, v = P - n t - C
 /// in studs, t the depth tolerance.
@@ -74,8 +77,19 @@ struct Tune {
 	fade_depth: f32,
 	fade_width: f32,
 	blur: f32,
-	/// the prepass's samples per pixel: AO_SAMPLES resolved to the farthest, or 1
-	samples: f32,
+	/// the prepass's samples per pixel, AO_SAMPLES resolved to the farthest or 1, when tuned ([`multisampled`])
+	samples: Option<f32>,
+}
+
+/// Whether the prepass takes AO_SAMPLES a pixel: unless on the mobile path (`mobile`), or as `R_OBJECT_TUNE_AO=samples=` says.
+fn multisampled(mobile: bool) -> bool {
+	tune().samples.map_or(!mobile, |samples| samples > 1.0)
+}
+
+/// About how many pixels tall the AO runs: [`WORKING_HEIGHT`], [`MOBILE_HEIGHT`] on the mobile path, or `R_OBJECT_AO_HEIGHT`.
+fn working_height(mobile: bool) -> f32 {
+	let default = if mobile { MOBILE_HEIGHT } else { WORKING_HEIGHT };
+	std::env::var("R_OBJECT_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(default)
 }
 
 fn tune() -> Tune {
@@ -93,7 +107,7 @@ fn tune() -> Tune {
 			fade_depth: FADE_DEPTH,
 			fade_width: FADE_WIDTH,
 			blur: BLUR_TOLERANCE,
-			samples: AO_SAMPLES as f32,
+			samples: None,
 		};
 		for pair in std::env::var("R_OBJECT_TUNE_AO").unwrap_or_default().split(',') {
 			let Some((key, value)) = pair.split_once('=') else {
@@ -114,7 +128,7 @@ fn tune() -> Tune {
 				"fade" => tune.fade_depth = value,
 				"fade_width" => tune.fade_width = value,
 				"blur" => tune.blur = value,
-				"samples" => tune.samples = value,
+				"samples" => tune.samples = Some(value),
 				_ => {}
 			}
 		}
@@ -245,6 +259,8 @@ pub struct AoTargets<'a> {
 	aspect: f32,
 	/// The clip's kept occlusion, `occlusion` its texture
 	history: Option<HistoryUse<'a>>,
+	/// Sized and sampled for the mobile path ([`AoTargets::size`])
+	mobile: bool,
 }
 
 /// The prepass's pipeline for the opaque parts of a side, into one sample per pixel or several.
@@ -322,23 +338,22 @@ fn half((width, height): (u32, u32)) -> (u32, u32) {
 
 impl<'a> AoTargets<'a> {
 	/// The prepass's size and samples for a view of `render_width` x `render_height`: a whole fraction
-	/// of it, about [`WORKING_HEIGHT`] tall (or its own size when smaller).
-	pub fn size(render_width: u32, render_height: u32) -> ((u32, u32), u32) {
-		let working = std::env::var("R_OBJECT_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(WORKING_HEIGHT);
+	/// of it, about [`WORKING_HEIGHT`] tall (or its own size when smaller); `mobile`: the mobile path's.
+	pub fn size(render_width: u32, render_height: u32, mobile: bool) -> ((u32, u32), u32) {
+		let working = working_height(mobile);
 		let factor = (render_height as f32 / working).round().max(1.0);
 		let width = (render_width as f32 / factor).ceil() as u32;
 		let height = (render_height as f32 / factor).ceil() as u32;
-		((width, height), if tune().samples > 1.0 { AO_SAMPLES } else { 1 })
+		((width, height), if multisampled(mobile) { AO_SAMPLES } else { 1 })
 	}
 
 	/// `keeps`: whether the renderer's adapter keeps a clip's occlusion ([`keeps`]).
-	pub fn new(lease: &Lease, render_width: u32, render_height: u32, history: Option<HistoryUse<'a>>, keeps: bool) -> Self {
-		let working = std::env::var("R_OBJECT_AO_HEIGHT").ok().and_then(|value| value.parse::<f32>().ok()).unwrap_or(WORKING_HEIGHT);
-		let factor = (render_height as f32 / working).round().max(1.0);
-		let ((width, height), _) = Self::size(render_width, render_height);
+	pub fn new(lease: &Lease, render_width: u32, render_height: u32, history: Option<HistoryUse<'a>>, keeps: bool, mobile: bool) -> Self {
+		let factor = (render_height as f32 / working_height(mobile)).round().max(1.0);
+		let ((width, height), prepass_samples) = Self::size(render_width, render_height, mobile);
 		let tune = tune();
 		let mut textures = Vec::new();
-		let samples = (tune.samples > 1.0).then(|| (target(lease, &mut textures, "ao normal samples", width, height, AO_NORMAL_FORMAT, AO_SAMPLES), target(lease, &mut textures, "ao depth samples", width, height, DEPTH_FORMAT, AO_SAMPLES)));
+		let samples = (prepass_samples > 1).then(|| (target(lease, &mut textures, "ao normal samples", width, height, AO_NORMAL_FORMAT, AO_SAMPLES), target(lease, &mut textures, "ao depth samples", width, height, DEPTH_FORMAT, AO_SAMPLES)));
 		let samples_depth = samples.as_ref().and_then(|_| textures.last().cloned());
 		let surfaces = target(lease, &mut textures, "ao surface depths", width, height, AO_SURFACE_FORMAT, 1);
 		let normals = target(lease, &mut textures, "ao normals", width, height, AO_NORMAL_FORMAT, 1);
@@ -355,7 +370,7 @@ impl<'a> AoTargets<'a> {
 			Some(HistoryUse { history, .. }) => history.occlusion(lease.device(), (width, height), radius),
 			None => target(lease, &mut Vec::new(), "ao", width, height, AO_FORMAT, 1),
 		};
-		Self { surfaces, normals, depth, half_depths, half_normals, settled, blurred, occlusion, samples, samples_depth, textures, radius, aspect: render_width as f32 / render_height as f32, history }
+		Self { surfaces, normals, depth, half_depths, half_normals, settled, blurred, occlusion, samples, samples_depth, textures, radius, aspect: render_width as f32 / render_height as f32, history, mobile }
 	}
 
 	/// The multisampled prepass's depth once [`AoTargets::encode`] drew it: each sample's frontmost
@@ -379,7 +394,7 @@ impl<'a> AoTargets<'a> {
 	/// Whether the multisampled prepass is drawn at `size`, the view's: its first samples then lie where
 	/// the view's single-sampled depth pass draws its pixels' middles ([`AoTargets::encode`]'s `first_samples`).
 	pub fn samples_at(&self, size: (u32, u32)) -> bool {
-		self.samples.is_some() && Self::size(size.0, size.1).0 == size
+		self.samples.is_some() && Self::size(size.0, size.1, self.mobile).0 == size
 	}
 
 	/// The prepass, its depth cleared (`load` false) or going on from the pass before it.

@@ -94,11 +94,14 @@ pub enum Key {
 	AoBlur,
 	AoUp,
 	BloomExtract,
+	BloomExtractFast,
 	BloomDown,
+	BloomDownFast,
 	BloomBlur,
 	BloomUp,
 	BloomBlurAdd,
 	Resolve,
+	ResolveOpaque,
 	/// The opaque parts' depth from the camera, single-sampled, for ForceField's contact glow and soft
 	/// particles (double-sided parts'?)
 	SceneDepth(bool),
@@ -123,6 +126,8 @@ pub enum Key {
 	OpaqueShare(bool),
 	/// The parts, per MSAA sample count: (samples, double-sided parts'?)
 	Opaque(u32, bool),
+	/// Lean opaque PBR + Neon pipeline for mobile GPUs (`fs_opaque_simple`).
+	OpaqueSimple(u32, bool),
 	Transparent(u32, bool),
 	/// As Transparent, over the world without a depth test.
 	OnTop(u32, bool),
@@ -138,13 +143,15 @@ pub enum Key {
 	/// mesh's, `vs_decal_bind`?)
 	Decal(u32, bool),
 	Sky(u32),
+	/// Lean sky pipeline for mobile GPUs without stars, clouds or atmosphere (`fs_sky_simple`).
+	SkySimple(u32),
 	/// A decal of an adornment drawn on top of everything (HandleAdornment.AlwaysOnTop), by sample count.
 	DecalOnTop(u32),
 }
 
 impl Key {
 	/// How many there are ([`Key::index`]).
-	const COUNT: usize = 85;
+	const COUNT: usize = 97;
 
 	/// With a sample count the pipelines are made for: one [`SAMPLE_COUNTS`] lacks draws with the
 	/// first's.
@@ -152,6 +159,7 @@ impl Key {
 		let listed = |samples: u32| if SAMPLE_COUNTS.contains(&samples) { samples } else { SAMPLE_COUNTS[0] };
 		match self {
 			Key::Opaque(samples, double_sided) => Key::Opaque(listed(samples), double_sided),
+			Key::OpaqueSimple(samples, double_sided) => Key::OpaqueSimple(listed(samples), double_sided),
 			Key::Transparent(samples, double_sided) => Key::Transparent(listed(samples), double_sided),
 			Key::OnTop(samples, double_sided) => Key::OnTop(listed(samples), double_sided),
 			Key::Glass(samples, double_sided) => Key::Glass(listed(samples), double_sided),
@@ -159,6 +167,7 @@ impl Key {
 			Key::Coverage(samples, double_sided) => Key::Coverage(listed(samples), double_sided),
 			Key::Decal(samples, bind_pose) => Key::Decal(listed(samples), bind_pose),
 			Key::Sky(samples) => Key::Sky(listed(samples)),
+			Key::SkySimple(samples) => Key::SkySimple(listed(samples)),
 			Key::DecalOnTop(samples) => Key::DecalOnTop(listed(samples)),
 			other => other,
 		}
@@ -187,6 +196,7 @@ impl Key {
 			Key::BloomDown => 11,
 			Key::BloomUp => 12,
 			Key::Resolve => 13,
+			Key::ResolveOpaque => 96,
 			Key::SceneDepth(double_sided) => 14 + double_sided as usize,
 			Key::SceneDepthCutout(double_sided) => 16 + double_sided as usize,
 			Key::SceneDepthCoverage(double_sided) => 18 + double_sided as usize,
@@ -214,6 +224,10 @@ impl Key {
 			Key::AoFirstSample => 75,
 			Key::SunMomentsArray => 61,
 			Key::DecalOnTop(samples) => 82 + sample(samples),
+			Key::OpaqueSimple(samples, double_sided) => 85 + sample(samples) * 2 + double_sided as usize,
+			Key::SkySimple(samples) => 91 + sample(samples),
+			Key::BloomExtractFast => 94,
+			Key::BloomDownFast => 95,
 		}
 	}
 
@@ -237,19 +251,23 @@ impl Key {
 			Key::AoBlur,
 			Key::AoUp,
 			Key::BloomExtract,
+			Key::BloomExtractFast,
 			Key::BloomDown,
+			Key::BloomDownFast,
 			Key::BloomBlur,
 			Key::BloomUp,
 			Key::BloomBlurAdd,
 			Key::Resolve,
+			Key::ResolveOpaque,
 		];
 		for flag in [false, true] {
 			keys.extend([Key::SceneDepth(flag), Key::SceneDepthCutout(flag), Key::SceneDepthCoverage(flag), Key::AoPrepass(flag), Key::AoPrepassCoverage(flag), Key::AoPrepassSamples(flag), Key::AoPrepassCoverageSamples(flag), Key::OpaqueShare(flag)]);
 			for samples in SAMPLE_COUNTS {
-				keys.extend([Key::Opaque(samples, flag), Key::Transparent(samples, flag), Key::OnTop(samples, flag), Key::Glass(samples, flag), Key::CutoutDepth(samples, flag), Key::Coverage(samples, flag), Key::Decal(samples, flag)]);
+				keys.extend([Key::Opaque(samples, flag), Key::OpaqueSimple(samples, flag), Key::Transparent(samples, flag), Key::OnTop(samples, flag), Key::Glass(samples, flag), Key::CutoutDepth(samples, flag), Key::Coverage(samples, flag), Key::Decal(samples, flag)]);
 			}
 		}
 		keys.extend(SAMPLE_COUNTS.map(Key::Sky));
+		keys.extend(SAMPLE_COUNTS.map(Key::SkySimple));
 		keys.extend(SAMPLE_COUNTS.map(Key::DecalOnTop));
 		keys
 	}
@@ -361,6 +379,8 @@ pub struct Pipelines {
 	pub bloom_layout: wgpu::BindGroupLayout,
 	/// fs_blur_add: the input and the level it is added to
 	pub bloom_pair_layout: wgpu::BindGroupLayout,
+	/// fs_down_fast: filterable input, uniform, and linear clamp sampler
+	pub bloom_fast_layout: wgpu::BindGroupLayout,
 	/// The ambient occlusion: its inputs drawn from the opaque parts, the occlusion and its blur
 	/// (render::ao)
 	pub ao_layout: wgpu::BindGroupLayout,
@@ -388,6 +408,7 @@ pub struct Pipelines {
 	resolve_pipeline_layout: wgpu::PipelineLayout,
 	bloom_pipeline_layout: wgpu::PipelineLayout,
 	bloom_pair_pipeline_layout: wgpu::PipelineLayout,
+	bloom_fast_pipeline_layout: wgpu::PipelineLayout,
 	ao_resolve_pipeline_layout: wgpu::PipelineLayout,
 	ao_pipeline_layout: wgpu::PipelineLayout,
 	modules: [OnceLock<wgpu::ShaderModule>; 8],
@@ -567,6 +588,14 @@ impl Pipelines {
 				texture_entry(2, wgpu::TextureViewDimension::D2, unfiltered),
 			],
 		});
+		let bloom_fast_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+			label: Some("bloom fast"),
+			entries: &[
+				texture_entry(0, wgpu::TextureViewDimension::D2, float),
+				buffer_entry(1, wgpu::BufferBindingType::Uniform),
+				sampler_entry(3, wgpu::SamplerBindingType::Filtering),
+			],
+		});
 
 		let ao_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
 			label: Some("ao"),
@@ -699,6 +728,11 @@ impl Pipelines {
 			bind_group_layouts: &[&bloom_pair_layout],
 			push_constant_ranges: &[],
 		});
+		let bloom_fast_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+			label: Some("bloom fast"),
+			bind_group_layouts: &[&bloom_fast_layout],
+			push_constant_ranges: &[],
+		});
 		let ao_resolve_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao resolve"), bind_group_layouts: &[&ao_resolve_layout], push_constant_ranges: &[] });
 		let ao_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("ao"), bind_group_layouts: &[&ao_layout], push_constant_ranges: &[] });
 		Self {
@@ -711,6 +745,7 @@ impl Pipelines {
 			resolve_layout,
 			bloom_layout,
 			bloom_pair_layout,
+			bloom_fast_layout,
 			ao_layout,
 			ao_resolve_layout,
 			sun_moments_layout,
@@ -728,6 +763,7 @@ impl Pipelines {
 			resolve_pipeline_layout,
 			bloom_pipeline_layout,
 			bloom_pair_pipeline_layout,
+			bloom_fast_pipeline_layout,
 			ao_resolve_pipeline_layout,
 			ao_pipeline_layout,
 			modules: Default::default(),
@@ -875,11 +911,14 @@ impl Pipelines {
 			Key::AoBlur => self.ao_pipeline("fs_ao_blur", &[ao_target(AO_HALF_FORMAT)]),
 			Key::AoUp => self.ao_pipeline("fs_ao_up", &[ao_target(AO_FORMAT)]),
 			Key::BloomExtract => self.bloom_pipeline("fs_extract", &self.bloom_pipeline_layout),
+			Key::BloomExtractFast => self.bloom_pipeline("fs_extract_fast", &self.bloom_pipeline_layout),
 			Key::BloomDown => self.bloom_pipeline("fs_down", &self.bloom_pipeline_layout),
+			Key::BloomDownFast => self.bloom_pipeline("fs_down_fast", &self.bloom_fast_pipeline_layout),
 			Key::BloomBlur => self.bloom_pipeline("fs_blur", &self.bloom_pipeline_layout),
 			Key::BloomUp => self.bloom_pipeline("fs_up", &self.bloom_pipeline_layout),
 			Key::BloomBlurAdd => self.bloom_pipeline("fs_blur_add", &self.bloom_pair_pipeline_layout),
-			Key::Resolve => self.resolve_pipeline(),
+			Key::Resolve => self.resolve_pipeline("fs_resolve"),
+			Key::ResolveOpaque => self.resolve_pipeline("fs_resolve_opaque"),
 			Key::SceneDepth(double_sided) => self.scene_depth_pipeline(cull(double_sided)),
 			Key::SceneDepthCutout(double_sided) => self.scene_depth_cutout_pipeline(cull(double_sided), "fs_cutout_prepass"),
 			Key::SceneDepthCoverage(double_sided) => self.scene_depth_cutout_pipeline(cull(double_sided), "fs_coverage_prepass"),
@@ -890,6 +929,7 @@ impl Pipelines {
 			Key::AoPrepassCoverageSamples(double_sided) => self.ao_prepass_pipeline(cull(double_sided), &self.mesh_pipeline_layout, "fs_ao_prepass_coverage_samples", AO_SAMPLES),
 			Key::OpaqueShare(multisampled) => self.opaque_share_pipeline(multisampled),
 			Key::Opaque(samples, double_sided) => self.mesh_pipeline(samples, "fs_opaque", cull(double_sided), None, true, all),
+			Key::OpaqueSimple(samples, double_sided) => self.mesh_pipeline(samples, "fs_opaque_simple", cull(double_sided), None, true, all),
 			Key::OnTop(samples, double_sided) => self.mesh_pipeline(samples, ON_TOP, cull(double_sided), Some(premultiplied), false, all),
 			Key::Transparent(samples, double_sided) => self.mesh_pipeline(samples, "fs_transparent", cull(double_sided), Some(premultiplied), false, all),
 			Key::Glass(samples, double_sided) => self.mesh_pipeline(samples, "fs_glass", cull(double_sided), None, true, all),
@@ -897,7 +937,8 @@ impl Pipelines {
 			Key::Coverage(samples, double_sided) => self.mesh_pipeline(samples, "fs_coverage", cull(double_sided), None, true, all),
 			Key::Decal(samples, false) => self.mesh_pipeline(samples, "fs_decal", back, Some(premultiplied), false, all),
 			Key::Decal(samples, true) => self.mesh_pipeline_from("vs_decal_bind", &[Vertex::layout(), Vertex::bind_layout()], samples, "fs_decal", back, Some(premultiplied), false, all),
-			Key::Sky(samples) => self.sky_pipeline(samples),
+			Key::Sky(samples) => self.sky_pipeline(samples, "fs_sky"),
+			Key::SkySimple(samples) => self.sky_pipeline(samples, "fs_sky_simple"),
 			Key::DecalOnTop(samples) => self.mesh_pipeline_compare("vs_main", &[Vertex::layout()], samples, "fs_decal", back, Some(premultiplied), false, all, wgpu::CompareFunction::Always),
 		}
 	}
@@ -1050,10 +1091,10 @@ impl Pipelines {
 		self.mesh_pipeline_from("vs_main", &[Vertex::layout()], samples, entry, cull, blend, write_depth, write_mask)
 	}
 
-	fn sky_pipeline(&self, samples: u32) -> wgpu::RenderPipeline {
+	fn sky_pipeline(&self, samples: u32, entry: &str) -> wgpu::RenderPipeline {
 		let module = self.module(Module::Sky);
 		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-			label: Some("sky"),
+			label: Some(entry),
 			layout: Some(&self.sky_pipeline_layout),
 			vertex: wgpu::VertexState { module, entry_point: Some("vs_fullscreen"), buffers: &[], compilation_options: Default::default() },
 			primitive: Default::default(),
@@ -1067,7 +1108,7 @@ impl Pipelines {
 			multisample: wgpu::MultisampleState { count: samples, mask: !0, alpha_to_coverage_enabled: false },
 			fragment: Some(wgpu::FragmentState {
 				module,
-				entry_point: Some("fs_sky"),
+				entry_point: Some(entry),
 				targets: &[Some(wgpu::ColorTargetState { format: HDR_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
 				compilation_options: Default::default(),
 			}),
@@ -1076,7 +1117,7 @@ impl Pipelines {
 		})
 	}
 
-	fn resolve_pipeline(&self) -> wgpu::RenderPipeline {
+	fn resolve_pipeline(&self, entry: &str) -> wgpu::RenderPipeline {
 		let module = self.module(Module::Resolve);
 		self.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
 			label: Some("resolve"),
@@ -1087,7 +1128,7 @@ impl Pipelines {
 			multisample: Default::default(),
 			fragment: Some(wgpu::FragmentState {
 				module,
-				entry_point: Some("fs_resolve"),
+				entry_point: Some(entry),
 				targets: &[Some(wgpu::ColorTargetState { format: OUTPUT_FORMAT, blend: None, write_mask: wgpu::ColorWrites::ALL })],
 				compilation_options: Default::default(),
 			}),
@@ -1449,6 +1490,10 @@ impl Pipelines {
 		self.get(Key::Opaque(samples, double_sided))
 	}
 
+	pub fn opaque_simple(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
+		self.get(Key::OpaqueSimple(samples, double_sided))
+	}
+
 	pub fn on_top(&self, samples: u32, double_sided: bool) -> &wgpu::RenderPipeline {
 		self.get(Key::OnTop(samples, double_sided))
 	}
@@ -1477,6 +1522,10 @@ impl Pipelines {
 
 	pub fn sky(&self, samples: u32) -> &wgpu::RenderPipeline {
 		self.get(Key::Sky(samples))
+	}
+
+	pub fn sky_simple(&self, samples: u32) -> &wgpu::RenderPipeline {
+		self.get(Key::SkySimple(samples))
 	}
 
 	pub fn bindless_material_layout(&self) -> Option<&wgpu::BindGroupLayout> {
@@ -1807,6 +1856,23 @@ impl PointMomentsPipelines {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn mobile_opaque_resolve_leaves_other_display_transforms_on_the_full_pipeline() {
+		use super::super::ResolveUniform;
+		let plain = ResolveUniform { params: [0.5, 1.0, 1.0, 0.0], correction: [0.0; 4], tint: [1.0; 4], bloom: [1.0; 4], rays: [0.0, 0.0, 0.0, 0.9] };
+		assert_eq!(plain.pipeline(true), Key::ResolveOpaque);
+		assert_eq!(plain.pipeline(false), Key::Resolve);
+		for (curve, supersample, alpha) in [(0.0, 1.0, 0.0), (2.0, 1.0, 0.0), (1.0, 2.0, 0.0), (1.0, 1.0, 1.0), (1.0, 1.0, 2.0)] {
+			assert_eq!(ResolveUniform { params: [0.5, curve, supersample, alpha], ..plain }.pipeline(true), Key::Resolve);
+		}
+		assert_eq!(ResolveUniform { correction: [0.0, 0.0, 0.0, 1.0], ..plain }.pipeline(true), Key::Resolve);
+		for i in 0..3 {
+			let mut effects = plain;
+			effects.rays[i] = 1.0;
+			assert_eq!(effects.pipeline(true), Key::Resolve);
+		}
+	}
 
 	/// Every key has a place of its own among the pipelines kept, and a sample count the pipelines are
 	/// not made for draws with the first's.
